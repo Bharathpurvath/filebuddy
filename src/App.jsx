@@ -59,6 +59,26 @@ async function getSavedFiles() {
   });
 }
 
+async function replaceSavedFiles(records) {
+  const db = await openDatabase();
+
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(STORE_NAME, "readwrite");
+    const store = transaction.objectStore(STORE_NAME);
+    store.clear();
+    records.forEach((record) => store.put(record));
+
+    transaction.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    transaction.onerror = () => {
+      db.close();
+      reject(transaction.error);
+    };
+  });
+}
+
 async function deleteSavedFile(id) {
   const db = await openDatabase();
 
@@ -91,14 +111,14 @@ function App() {
     async function loadFiles() {
       try {
         const savedFiles = await getSavedFiles();
-
         if (active) {
-          setFiles(
-            savedFiles.map((item) => ({
+          setFiles((previous) => {
+            previous.forEach((item) => item.url && URL.revokeObjectURL(item.url));
+            return savedFiles.map((item) => ({
               ...item,
               url: URL.createObjectURL(item.file),
-            }))
-          );
+            }));
+          });
         }
       } catch (error) {
         console.error("Could not load saved files:", error);
@@ -108,10 +128,72 @@ function App() {
       }
     }
 
-    loadFiles();
+    function handleAccountStateLoaded(event) {
+      if (event.detail?.appId === "filebuddy") void loadFiles();
+    }
+    window.addEventListener("app-account-state-loaded", handleAccountStateLoaded);
 
+    window.AppAccount.init({
+      appId: "filebuddy",
+      label: "your files",
+      readState: async () => {
+        const records = await getSavedFiles();
+        return records.map(({ id, name, size, type, lastModified, addedAt, cloudPath }) => ({
+          id, name, size, type, lastModified, addedAt, cloudPath: cloudPath || null
+        }));
+      },
+      hasLocalData: (records) => Array.isArray(records) && records.length > 0,
+      prepareCloudState: async (records, user, client) => {
+        const localFiles = await getSavedFiles();
+        const cloudRecords = [];
+        for (const record of records) {
+          if (record.cloudPath) {
+            cloudRecords.push(record);
+            continue;
+          }
+          const localFile = localFiles.find((item) => item.id === record.id);
+          if (!localFile?.file) throw new Error("A local file is missing.");
+          const safeName = String(record.name || "file").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "file";
+          const cloudPath = `${user.id}/${record.id}/${safeName}`;
+          const { data, error } = await client.storage
+            .from("filebuddy-private")
+            .upload(cloudPath, localFile.file, {
+              upsert: true,
+              contentType: record.type || "application/octet-stream"
+            });
+          if (error) throw error;
+          const savedPath = data?.path || cloudPath;
+          await saveFile({ ...localFile, cloudPath: savedPath });
+          cloudRecords.push({ ...record, cloudPath: savedPath });
+        }
+        return cloudRecords;
+      },
+      writeState: async (records, user, client) => {
+        const existingFiles = await getSavedFiles();
+        const restored = [];
+        for (const record of Array.isArray(records) ? records : []) {
+          if (!record.cloudPath) throw new Error("Cloud file metadata is incomplete.");
+          const existing = existingFiles.find((item) => item.id === record.id);
+          let file = existing?.cloudPath === record.cloudPath ? existing.file : null;
+          if (!file) {
+            const { data, error } = await client.storage
+              .from("filebuddy-private")
+              .download(record.cloudPath);
+            if (error) throw error;
+            file = data;
+          }
+          restored.push({ ...record, file });
+        }
+        await replaceSavedFiles(restored);
+      },
+      headerSelector: ".navbar",
+      beforeSelector: ".status"
+    });
+
+    void loadFiles();
     return () => {
       active = false;
+      window.removeEventListener("app-account-state-loaded", handleAccountStateLoaded);
     };
   }, []);
 
@@ -131,6 +213,7 @@ function App() {
 
       try {
         await saveFile(record);
+        window.AppAccount.scheduleSave();
 
         setFiles((previous) => [
           ...previous,
@@ -156,10 +239,19 @@ function App() {
     try {
       await deleteSavedFile(id);
 
+      let cloudDeleteFailed = false;
+      const accountUser = window.AppAccount.getUser();
+      const accountClient = window.AppAccount.getClient();
+      if (selected?.cloudPath && accountUser && accountClient) {
+        const { error } = await accountClient.storage.from("filebuddy-private").remove([selected.cloudPath]);
+        cloudDeleteFailed = Boolean(error);
+      }
+      window.AppAccount.scheduleSave();
+
       if (selected) URL.revokeObjectURL(selected.url);
 
       setFiles((previous) => previous.filter((item) => item.id !== id));
-      setMessage("");
+      setMessage(cloudDeleteFailed ? "Removed here, but the cloud copy could not be deleted." : "");
     } catch (error) {
       console.error("Could not remove file:", error);
       setMessage("Could not remove this file from browser storage");
