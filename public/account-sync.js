@@ -9,8 +9,8 @@
     ui.message.classList.toggle("is-error", Boolean(isError));
   }
   function accountLabel() {
-    if (!client) return "Sign in to sync";
-    if (!user) return "Sign in to sync";
+    if (!client) return "Sign in";
+    if (!user) return "Sign in";
     if (status === "syncing") return "Syncing…";
     if (status === "error") return "Sync issue";
     return "My account";
@@ -54,7 +54,7 @@
     const button = document.createElement("button");
     button.type = "button";
     button.className = "app-account-trigger";
-    button.textContent = "Sign in to sync";
+    button.textContent = "Sign in";
     const host = document.querySelector(options.slotSelector || options.headerSelector || "header");
     if (host) {
       const before = options.beforeSelector ? host.querySelector(options.beforeSelector) : null;
@@ -131,7 +131,7 @@
       const localExists = hasLocalData(local);
       if (row && localExists && stable(local) !== stable(row.app_state)) {
         const keepLocal = window.confirm("This device and your account have different " + options.label + " data. Choose OK to replace the cloud copy with this device's data. Choose Cancel to load the cloud copy here.");
-        if (keepLocal) await saveNow();
+        if (keepLocal) { const saved = await saveNow(); if (!saved) throw new Error("Cloud save failed"); }
         else await writeLocal(row.app_state, incomingUser);
       } else if (row) {
         await writeLocal(row.app_state, incomingUser);
@@ -143,6 +143,7 @@
       status = "saved";
       updateButton();
     } catch (error) {
+      lastLoadedUser = null;
       status = "error";
       updateButton();
       showMessage("Sign-in worked, but cloud data could not load. Your local data is still here. Check the Supabase database setup.", true);
@@ -178,6 +179,7 @@
     updateButton();
     try {
       let state = await readLocal();
+      if (state === null || state === undefined) { status = "saved"; updateButton(); showMessage("There are no saved changes to sync yet."); return true; }
       if (typeof options.prepareCloudState === "function") state = await options.prepareCloudState(state, user, client);
       const result = await client.from("user_app_state").upsert({
         user_id: user.id,
